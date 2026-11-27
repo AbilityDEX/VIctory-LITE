@@ -516,7 +516,12 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_FRAMES: u64 = 4;
+    // Only emergency-purge staging after 1 frame when OS commit is actually
+    // critical (< 1.5 GiB). On 16 GB RAM PCs with a large SSD pagefile,
+    // `pressured()` stays true whenever free physical RAM <= 3 GiB, and
+    // purging staging every frame stalls wall/scene texture streaming.
+    let emergency = crate::residency::critical_commit();
+    let idle_frames = if emergency { 1 } else { 4 };
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return;
@@ -524,14 +529,18 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+    let idle_ms = if emergency {
+        0
+    } else {
+        crate::host::ram_idle_ms(crate::residency::headroom())
+    };
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
     map.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, idle_frames);
         if !keep {
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(s.bytes, Relaxed);
@@ -881,6 +890,66 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     });
 }
 
+/// Optional maximum texture dimension (`VICTORY_TEXTURE_MAX_DIM`, e.g. `512`
+/// or `1024`; off when unset or `0`) for BC-compressed placed world textures.
+pub(crate) fn max_dim() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("VICTORY_TEXTURE_MAX_DIM")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .map(|v| v.max(64));
+        if let Some(max_dim) = cap {
+            tracing::warn!(max_dim, "BC world texture mip cap active (VICTORY_TEXTURE_MAX_DIM)");
+        }
+        cap
+    })
+}
+
+/// Optional tighter maximum dimension (`VICTORY_TEXTURE_MAX_DIM_AUX`, e.g. `256`)
+/// for BC4/BC5 auxiliary material maps (normal, roughness, AO, masks) while
+/// keeping BC1/BC3/BC7 color/albedo textures sharp at `VICTORY_TEXTURE_MAX_DIM`.
+pub(crate) fn max_dim_aux() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("VICTORY_TEXTURE_MAX_DIM_AUX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .map(|v| v.max(64));
+        if let Some(max_dim_aux) = cap {
+            tracing::warn!(max_dim_aux, "BC4/BC5 normal/mask mip cap active (VICTORY_TEXTURE_MAX_DIM_AUX)");
+        }
+        cap
+    })
+}
+
+/// Optional extra top mips to drop (`VICTORY_TEXTURE_DROP_MIPS`, 0..=4; 0 off)
+/// for BC-compressed placed world textures.
+pub(crate) fn drop_mips() -> u32 {
+    static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| {
+        let drop = std::env::var("VICTORY_TEXTURE_DROP_MIPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(4);
+        if drop > 0 {
+            tracing::warn!(drop, "BC world texture mip drop active (VICTORY_TEXTURE_DROP_MIPS)");
+        }
+        drop
+    })
+}
+
+/// Lowest mip index whose largest dimension is `<= cap`.
+pub(crate) fn capped_first_mip(width: u32, height: u32, levels: usize, cap: u32) -> usize {
+    let largest = width.max(height);
+    (0..levels.min(32))
+        .find(|&level| (largest >> level).max(1) <= cap)
+        .unwrap_or_else(|| levels.saturating_sub(1))
+}
+
 fn record_upload(
     list: &HostList,
     resource: This,
@@ -893,7 +962,10 @@ fn record_upload(
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    // Only emit aliasing barriers on resources actually placed in a pool block
+    // (GTX 1650 nvwgf2umx faults on aliasing barriers for committed textures;
+    // ported from ad3lre/victory-nvidia-8gb a1f6fc88).
+    if !staging.uploaded.load(Relaxed) && crate::pool::placed_in_block(texture) {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

@@ -417,6 +417,46 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether the once-per-second sweep runs asynchronously on a low-priority
+/// background thread (`VICTORY_SWEEP_ASYNC=0` runs inline; ported from RAZDA4A-XEN d16ca9a7).
+fn sweep_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASYNC").is_none_or(|v| v != "0"))
+}
+
+fn schedule_sweep_async() {
+    static WAKE: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+    let pair = WAKE.get_or_init(|| {
+        let pair = (Mutex::new(false), std::sync::Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("victory-sweep".into())
+            .spawn(|| {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: sets only this background worker's priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                let Some((lock, cv)) = WAKE.get() else {
+                    return;
+                };
+                loop {
+                    let mut due = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*due {
+                        due = cv.wait(due).unwrap_or_else(|e| e.into_inner());
+                    }
+                    *due = false;
+                    drop(due);
+                    let _ = std::panic::catch_unwind(sweep_now);
+                }
+            });
+        pair
+    });
+    if let Ok(mut due) = pair.0.try_lock() {
+        *due = true;
+        pair.1.notify_one();
+    }
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -438,16 +478,30 @@ fn sweep() {
     {
         return;
     }
+    if sweep_async() && !crate::residency::critical_commit() {
+        schedule_sweep_async();
+    } else {
+        sweep_now();
+    }
+}
+
+fn sweep_now() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let pressured = crate::residency::pressured();
+    if pressured {
         trim_spare_chunks();
     }
+    let incremental = sweep_async() && !pressured;
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    if incremental { std::thread::yield_now(); }
     crate::pipeline::trim_library();
+    if incremental { std::thread::yield_now(); }
     crate::shadow::let_go_idle();
+    if incremental { std::thread::yield_now(); }
     crate::texture::let_go_idle();
+    if incremental { std::thread::yield_now(); }
     crate::resource::let_go_idle();
 }
 
@@ -502,10 +556,14 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
-fn bury(finished: u64) {
+/// Whether retired D3D12 resources are dropped asynchronously on a background
+/// reaper thread (`VICTORY_BURY_ASYNC=0` drops inline; ported from RAZDA4A-XEN d16ca9a7).
+fn bury_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_ASYNC").is_none_or(|v| v != "0"))
+}
+
+fn bury_now(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,6 +574,64 @@ fn bury(finished: u64) {
         retired.drain(..n).collect()
     };
     drop(done);
+}
+
+/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
+/// numbers come in order, but for threads that overtake each other: one of
+/// those is dropped a little later than it could be.
+fn bury(finished: u64) {
+    if !bury_async() || crate::residency::critical_commit() {
+        bury_now(finished);
+        return;
+    }
+    static TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WAKE: OnceLock<(Mutex<u64>, std::sync::Condvar)> = OnceLock::new();
+    TARGET.fetch_max(finished, Ordering::Release);
+    let now = coarse_ms();
+    let last = LAST_WAKE.load(Ordering::Relaxed);
+    if now < last + 100
+        || LAST_WAKE
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let pair = WAKE.get_or_init(|| {
+        let pair = (Mutex::new(0u64), std::sync::Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(|| {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: sets only this background worker's priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                let Some((lock, cv)) = WAKE.get() else {
+                    return;
+                };
+                let mut seen = 0u64;
+                loop {
+                    let target = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while *guard <= seen {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        seen = *guard;
+                        seen
+                    };
+                    let _ = std::panic::catch_unwind(|| bury_now(target));
+                }
+            });
+        pair
+    });
+    let target = TARGET.load(Ordering::Acquire);
+    if let Ok(mut guard) = pair.0.try_lock()
+        && target > *guard
+    {
+        *guard = target;
+        pair.1.notify_one();
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -3665,6 +3781,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    crate::port::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -3682,7 +3799,6 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod indirects;
-#[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
 mod send;
@@ -7321,6 +7437,7 @@ impl HostList {
                     }
                     batch.fill();
                     batch.title_written();
+                    crate::port::copied(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -7336,6 +7453,7 @@ impl HostList {
                     {
                         copies += 1;
                     }
+                    crate::port::filled(src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -8653,7 +8771,7 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
-    #[cfg(feature = "diagnostics")]
+    /// The numbers panel (F3), available in every build.
     panel: panel::Panel,
 }
 
@@ -8685,7 +8803,6 @@ impl Meter {
     }
 
     /// Whether the next frame counted makes the frame-rate line.
-    #[cfg(feature = "diagnostics")]
     fn line_due(&self) -> bool {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
@@ -8743,10 +8860,12 @@ impl Meter {
         split_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if passes + compares > 0.0 {
+            let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if passes + compares + wc_left > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
+                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
+                     {wc_left:.1} MB declared written in write-combined memory left without copy-back (VICTORY_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
@@ -9209,7 +9328,6 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -9258,7 +9376,6 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
-            #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
             showing.end();
@@ -9313,7 +9430,6 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
-                #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
         }

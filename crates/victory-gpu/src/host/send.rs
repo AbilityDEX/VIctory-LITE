@@ -119,8 +119,18 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+/// Configurable via `VICTORY_SEND_SPARE_MB` (ported from RAZDA4A-XEN).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if let Some(mb) = std::env::var("VICTORY_SEND_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            return mb << 20;
+        }
+        if on_card() { 256 << 20 } else { 768 << 20 }
+    })
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

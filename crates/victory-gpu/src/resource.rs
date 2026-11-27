@@ -103,13 +103,68 @@ impl ResourceDesc {
     /// The texture of this one's levels from `base` on.
     fn from_level(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
-        if base > 0 {
+        if base > 0 && d.mip_levels > 0 {
+            let base = base.min(u32::from(d.mip_levels - 1));
             d.width = (d.width >> base).max(1);
             d.height = (d.height >> base).max(1);
             d.mip_levels -= base as u16;
         }
         d
     }
+}
+
+/// Whether `format` is a BC1–BC7 block-compressed texture (world/material/ped
+/// textures; excludes uncompressed UI/HUD/loading/font/LUT surfaces).
+#[cfg(windows)]
+pub(crate) fn is_bc_format(format: u32) -> bool {
+    matches!(pc_format(format), 70..=84 | 94..=99)
+}
+
+/// Whether `format` is a BC4 or BC5 auxiliary material map (normal, roughness,
+/// AO, mask — never primary RGB albedo/UI).
+#[cfg(windows)]
+pub(crate) fn is_bc_aux_format(format: u32) -> bool {
+    matches!(pc_format(format), 79..=84)
+}
+
+/// Whether a texture may be placed at 4 KiB (`D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`).
+/// Avoids GTX 1650 `nvwgf2umx` faults on `GetResourceAllocationInfo(Alignment=4096)`
+/// (ported from ad3lre/victory-nvidia-8gb a1f6fc88).
+#[cfg(windows)]
+pub(crate) fn small_placement(
+    texture_2d: bool,
+    width: u64,
+    height: u32,
+    layers: u16,
+    samples: u32,
+    format: u32,
+    render_or_depth: bool,
+) -> bool {
+    if !texture_2d || render_or_depth || samples != 1 || layers != 1 || width == 0 || height == 0 {
+        return false;
+    }
+    let Some((bytes, block)) = element(format) else {
+        return false;
+    };
+    if bytes == 0 || block == 0 {
+        return false;
+    }
+    let mut size_x = width;
+    let mut size_y = u64::from(height);
+    let bits = bytes.saturating_mul(8);
+    if block > 1 {
+        size_x = size_x.div_ceil(block);
+        size_y = size_y.div_ceil(block);
+    }
+    let (tile_x, tile_y): (u64, u64) = match bits {
+        8 => (64, 64),
+        16 => (64, 32),
+        32 => (32, 32),
+        64 => (32, 16),
+        128 => (16, 16),
+        _ => return false,
+    };
+    size_x.div_ceil(tile_x).saturating_mul(size_y.div_ceil(tile_y)) <= 16
 }
 
 #[repr(C)]
@@ -433,6 +488,31 @@ pub(crate) fn twin_plane_resource<'a>(
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
 }
 
+/// Shared scratch buffers for depth-stencil twin copies, one per power-of-two
+/// size class (upstream #2162 / RAZDA4A-XEN 76b58130): avoids allocating a
+/// dedicated VRAM copy buffer for each of the 35+ depth twins. Safe because
+/// every twin copy starts in `COMMON` and returns to `COMMON` on the direct queue.
+#[cfg(windows)]
+fn shared_twin_scratch(
+    host: &crate::host::Host,
+    size: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    struct Pool(Vec<(u64, ID3D12Resource)>);
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Pool {}
+    static SCRATCH: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool(Vec::new()));
+    let class = size.max(1 << 16).next_power_of_two();
+    let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, buffer)) = pool.0.iter().find(|(c, _)| *c == class) {
+        return Some(buffer.clone());
+    }
+    let buffer = host.uav_buffer(class)?;
+    crate::host::name(&buffer, || format!("depth twin shared scratch {class:#x}"));
+    pool.0.push((class, buffer.clone()));
+    Some(buffer)
+}
+
 /// The colour twin for a texture described by `desc` whose host copy is
 /// `depth`, if the title asks for depth and unordered access both and the
 /// host can copy between the two: the same size, mips and slices in the
@@ -534,7 +614,7 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(bytes) else {
+        let Some(buffer) = shared_twin_scratch(host, bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
@@ -1338,6 +1418,93 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
 /// one go on showing it until that is done).
+/// Cached VRAM usage percent (refreshed every ~250 ms) for dynamic pressure
+/// mip-cap step-down during heavy scene transitions.
+#[cfg(windows)]
+fn cached_vram_percent() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST_TENTH: AtomicU64 = AtomicU64::new(0);
+    static LAST_PCT: AtomicU64 = AtomicU64::new(0);
+    let slot = crate::host::coarse_ms() / 250 + 1;
+    if LAST_TENTH.load(Relaxed) == slot {
+        return LAST_PCT.load(Relaxed);
+    }
+    LAST_TENTH.store(slot, Relaxed);
+    let pct = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map_or(0, |[budget, used, ..]| {
+            if budget == 0 { 0 } else { (u128::from(used) * 100 / u128::from(budget)) as u64 }
+        });
+    LAST_PCT.store(pct, Relaxed);
+    pct
+}
+
+/// Whether `VICTORY_TEXTURE_PRESSURE_CAP=1` dynamically halves the world BC
+/// texture cap when VRAM usage reaches >= 90% (prevents scene-transition stalls
+/// while keeping menus/loading screens 100% untouched).
+#[cfg(windows)]
+fn pressure_cap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_PRESSURE_CAP").is_some_and(|v| v != "0"))
+}
+
+/// Whether the 3D world's render targets are allocated (`>= 650 MiB`).
+/// Before the 3D world starts (title screen, menus, initial loading screens),
+/// this is `false` so NO textures (including 2048x1024 / 2048x2048 BC7 loading
+/// screen artwork) ever get mip-capped.
+#[cfg(windows)]
+fn world_targets_active() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    // Menus and loading screens stay <= 250 MiB of render targets; the 3D
+    // intro/world starts above 350 MiB. Activating at 280 MiB keeps loading
+    // screens uncapped while preventing 1+ GiB of uncapped 2K/4K intro world
+    // textures from flooding 4 GB VRAM before the cap turns on.
+    targets >= (280 << 20)
+}
+
+/// Minimum mip level forced by `VICTORY_TEXTURE_MAX_DIM` / `VICTORY_TEXTURE_DROP_MIPS`
+/// for BC-compressed streamed 3D world textures only.
+/// Strictly skips:
+/// - everything before 3D world render targets exist (menus & loading screens),
+/// - non-BC formats (HUD, fonts, uncompressed UI/menus/loading screens),
+/// - non-power-of-two dimensions (e.g. 1920x1080 / 1280x720 / 3840x2160 loading
+///   screens, menu artwork, 16:9 UI banners),
+/// - short mip chains (< 4 mips, typical of UI/menu/splash cards; real streamed
+///   3D world materials have full mip chains).
+#[cfg(windows)]
+fn capped_world_mip(desc: &ResourceDesc) -> u32 {
+    if !world_targets_active()
+        || !is_bc_format(desc.format)
+        || desc.mip_levels < 4
+        || !desc.width.is_power_of_two()
+        || !desc.height.is_power_of_two()
+    {
+        return 0;
+    }
+    let mut first = crate::texture::drop_mips();
+    let mut cap = match (
+        crate::texture::max_dim(),
+        if is_bc_aux_format(desc.format) { crate::texture::max_dim_aux() } else { None },
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if pressure_cap_on() && cached_vram_percent() >= 90 {
+        cap = cap.map(|c| (c / 2).max(128));
+    }
+    if let Some(cap) = cap {
+        let cap_mip = crate::texture::capped_first_mip(
+            desc.width.min(u64::from(u32::MAX)) as u32,
+            desc.height,
+            usize::from(desc.mip_levels),
+            cap,
+        ) as u32;
+        first = first.max(cap_mip);
+    }
+    first.min(u32::from(desc.mip_levels - 1))
+}
+
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1348,6 +1515,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    let first = first.max(capped_world_mip(&r.desc));
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
@@ -1580,8 +1748,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
-            if first != u32::MAX {
+            let cap_mip = capped_world_mip(&r.desc);
+            let first = match wanted.min(viewed) {
+                u32::MAX => cap_mip,
+                f => f.max(cap_mip),
+            };
+            if first > 0 {
                 base = base_level(&r.desc, first);
             }
         }
@@ -1673,18 +1845,22 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
 /// which ended runs 20 and 24.
 #[cfg(windows)]
+fn texture_budget_limit() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().filter(|&mb| mb > 0).map(|mb| mb << 20)
+    })
+}
+
+#[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
+    if let Some(limit) = texture_budget_limit() {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
@@ -2012,6 +2188,74 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+/// Whether placed render targets / UAVs whose backing title memory has been
+/// unmapped by the title and that have been idle with zero list/slot references
+/// may be reclaimed (`VICTORY_TARGET_SWEEP=1`; off by default).
+#[cfg(windows)]
+fn target_sweep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TARGET_SWEEP").is_some_and(|v| v != "0");
+        if on {
+            tracing::warn!("dead unmapped render-target reclaim active (VICTORY_TARGET_SWEEP=1)");
+        }
+        on
+    })
+}
+
+/// Whether a concise release-mode VRAM/SHARED breakdown line is logged every
+/// 15 seconds (`VICTORY_VRAM_STATS=1`; off by default).
+#[cfg(windows)]
+fn vram_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_STATS").is_some_and(|v| v != "0"))
+}
+
+#[cfg(windows)]
+static TARGETS_SWEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+fn log_vram_stats(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !vram_stats_on() {
+        return;
+    }
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST_MS.load(Relaxed);
+    if now < last + 15_000
+        || LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+    {
+        return;
+    }
+    let [budget, used, _, shared] = memory.unwrap_or_default();
+    let filled_mb = KINDS[1].load(Relaxed) >> 20;
+    let total_tex_mb = HOST_TEXTURES[1].load(Relaxed) >> 20;
+    let targets_mb = total_tex_mb.saturating_sub(filled_mb);
+    let [pool_tex_mb, pool_free_mb, pool_stage_mb] = crate::pool::block_mib();
+    let card_buf_mb = crate::shadow::live_span_bytes() >> 20;
+    let card_before_mb = crate::shadow::card_before_bytes() >> 20;
+    let scratch_mb = crate::host::ALIVE[2].load(Relaxed) >> 20;
+    let swept_n = TARGETS_SWEPT[0].load(Relaxed);
+    let swept_mb = TARGETS_SWEPT[1].load(Relaxed) >> 20;
+    tracing::warn!(
+        vram_mb = used >> 20,
+        budget_mb = budget >> 20,
+        shared_mb = shared >> 20,
+        filled_tex_mb = filled_mb,
+        targets_mb,
+        pool_tex_mb,
+        pool_free_mb,
+        pool_stage_mb,
+        card_buf_mb,
+        card_before_mb,
+        scratch_mb,
+        targets_swept_n = swept_n,
+        targets_swept_mb = swept_mb,
+        "vram breakdown (VICTORY_VRAM_STATS=1)"
+    );
+}
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2126,6 +2370,71 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    // Optional reclaim of dead placed render targets / UAVs whose backing title
+    // memory is already unmapped and that have zero list or descriptor-slot refs.
+    if target_sweep_on() {
+        let pressured = match memory {
+            Some([budget, used, ..]) if budget > 0 => u128::from(used) * 100 >= u128::from(budget) * 80,
+            _ => true,
+        };
+        if pressured {
+            let (mut rt_went, mut rt_bytes) = (0u64, 0u64);
+            for &at in all.iter() {
+                // SAFETY: `all` mutex is held, matching the texture sweep above.
+                let r = unsafe { &*(at as *const Resource) };
+                if fills(&r.desc) || !r.host.placed.load(Relaxed) {
+                    continue;
+                }
+                let used = r.host.used.load(Relaxed);
+                if used == 0
+                    || !crate::host::long_ago(used, 15_000, 30)
+                    || crate::texture::committed(r.data().cast_const(), 1)
+                {
+                    continue;
+                }
+                let gone = {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let idle = made.as_ref().is_some_and(|(host, twin)| {
+                        let twin_idle = twin.as_ref().is_none_or(|t| {
+                            std::sync::Arc::strong_count(t) == 1
+                                && std::sync::Arc::strong_count(&t.colour) == 1
+                                && crate::host::references(&t.colour.texture) == 1
+                                && t.plane.as_ref().is_none_or(|p| {
+                                    std::sync::Arc::strong_count(p) == 1
+                                        && crate::host::references(&p.texture) == 1
+                                })
+                        });
+                        crate::host::long_ago(r.host.used.load(Relaxed), 15_000, 30)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1
+                            && twin_idle
+                    });
+                    if idle { made.take() } else { None }
+                };
+                if let Some((host, twin)) = gone {
+                    let b = host.bytes
+                        + twin.as_ref().map_or(0, |t| {
+                            t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)
+                        });
+                    rt_went += 1;
+                    rt_bytes += b;
+                    crate::host::retire((host, twin));
+                }
+            }
+            if rt_went > 0 {
+                TARGETS_SWEPT[0].fetch_add(rt_went, Relaxed);
+                TARGETS_SWEPT[1].fetch_add(rt_bytes, Relaxed);
+                tracing::warn!(
+                    reclaimed = rt_went,
+                    mib = rt_bytes >> 20,
+                    total_mib = TARGETS_SWEPT[1].load(Relaxed) >> 20,
+                    "reclaimed dead unmapped render targets (VICTORY_TARGET_SWEEP=1)"
+                );
+            }
+        }
+    }
+    drop(all);
+    log_vram_stats(memory);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2941,19 +3250,20 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`].
-#[cfg(windows)]
+/// (address and description): for [`PLACED_TWINS`]. Diagnostics builds only
+/// (VIctory-NVIDIA 5b367589, PR #13).
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
 /// filler was left out of the key ([`texture_at`]).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`PLACED_TWINS`].
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_filler_twins() -> u64 {
     PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -3034,6 +3344,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
@@ -3044,6 +3355,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
+    #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {

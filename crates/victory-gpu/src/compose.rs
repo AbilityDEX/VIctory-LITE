@@ -11,7 +11,8 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Tone : register(b0) { float shadow_lift; };
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -26,10 +27,34 @@ V vs(uint id : SV_VertexID) {
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    if (shadow_lift > 0.0) {
+        float l = dot(s.rgb, float3(0.2126, 0.7152, 0.0722));
+        float boost = 1.0 + shadow_lift * pow(1.0 - saturate(l), 3.0);
+        s.rgb = saturate(s.rgb * boost);
+    }
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
+
+fn parse_shadow_lift(val: &str) -> f32 {
+    val.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 6.0))
+}
+
+fn shadow_lift() -> f32 {
+    static LIFT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *LIFT.get_or_init(|| {
+        let lift = parse_shadow_lift(&std::env::var("VICTORY_SHADOW_LIFT").unwrap_or_default());
+        if lift > 0.0 {
+            tracing::warn!(lift, "scene shadow lift active in display composer (VICTORY_SHADOW_LIFT)");
+        }
+        lift
+    })
+}
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
@@ -168,7 +193,9 @@ impl Composer {
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
-            list.SetGraphicsRootDescriptorTable(0, gpu);
+            let lift = shadow_lift().to_bits();
+            list.SetGraphicsRoot32BitConstants(0, 1, (&raw const lift).cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
