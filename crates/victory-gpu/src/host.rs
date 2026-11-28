@@ -1007,18 +1007,20 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
         }
-        let device = if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
+        let mut device: Option<ID3D12Device> = None;
+        // Diagnostics: the software adapter, on which a shader's wild access
+        // is an access violation in this process (a crash report with the
+        // address and instruction) instead of a GPU fault and driver reset.
+        if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
             let adapter = warp_adapter()?;
-            let mut dev: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev)?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
-            dev.ok_or_else(windows::core::Error::empty)?
         } else {
-            let dev = create_preferred_device()?;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
-            dev
-        };
+        }
+        let device = device.ok_or_else(windows::core::Error::empty)?;
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -1100,84 +1102,6 @@ fn create() -> windows::core::Result<Host> {
             fallback_sampler: OnceLock::new(),
         })
     }
-}
-
-/// Checks whether a D3D12 device supports Mesh Shaders and Shader Model 6.6.
-unsafe fn device_supports_mesh_6_6(device: &ID3D12Device) -> bool {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-        HighestShaderModel: D3D_SHADER_MODEL_6_6,
-    };
-    // SAFETY: each query writes its own structure of the given size.
-    unsafe {
-        device
-            .CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS7,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-            .is_ok()
-            && device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_SHADER_MODEL,
-                    (&raw mut model).cast(),
-                    size_of_val(&model) as u32,
-                )
-                .is_ok()
-            && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
-    }
-}
-
-/// Picks a high-performance hardware D3D12 adapter that supports Mesh Shaders
-/// and Shader Model 6.6 (preventing dual-GPU / APU systems from picking an
-/// iGPU without Mesh Shaders, which leaves only eyes/mouth/UI rendered).
-unsafe fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
-    // SAFETY: standard DXGI/D3D12 adapter enumeration and device creation.
-    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
-        let mut fallback: Option<(ID3D12Device, String)> = None;
-        let mut idx = 0u32;
-        while let Ok(adapter) = unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-        } {
-            idx += 1;
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-                continue;
-            };
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            let gpu = String::from_utf16_lossy(&desc.Description[..end]);
-            let mut dev: Option<ID3D12Device> = None;
-            if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_ok()
-                && let Some(dev) = dev
-            {
-                if unsafe { device_supports_mesh_6_6(&dev) } {
-                    tracing::warn!(
-                        gpu = %gpu,
-                        vram_mb = desc.DedicatedVideoMemory >> 20,
-                        "selected high-performance D3D12 GPU with Mesh Shaders + SM 6.6"
-                    );
-                    return Ok(dev);
-                }
-                if fallback.is_none() {
-                    fallback = Some((dev, gpu));
-                }
-            }
-        }
-        if let Some((dev, gpu)) = fallback {
-            tracing::error!(
-                gpu = %gpu,
-                "GPU does NOT support Mesh Shaders + Shader Model 6.6; world geometry/bodies will NOT render (only eyes/mouth/UI). Requires GTX 16xx / RTX 20xx+ / RX 6000+ / Intel Arc with updated drivers and Windows 10 2004+."
-            );
-            return Ok(dev);
-        }
-    }
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: fallback to default adapter.
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)? };
-    device.ok_or_else(windows::core::Error::empty)
 }
 
 impl Host {

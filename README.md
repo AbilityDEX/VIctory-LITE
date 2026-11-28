@@ -17,10 +17,10 @@ A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (
   * `VICTORY_POOL_BLOCK_MB=4` (4 MiB texture pool blocks) to cut trapped free holes in 4 GB VRAM without committed-resource fence stalls.
   * 4 Copy-Queue upload-ahead workers (`texture/ahead.rs`, 64 MiB in-flight, 24 MiB / 128-texture batches), `16,384`-slot scan window per pass, ~1.4 s retry cap on partially-mapped slots (`draw.rs`), `128 MiB / 35 ms` early pre-draw upload pass, and adaptive `VICTORY_MAP_THREADS=auto`.
 
-* **GPU performance & visual clarity (no shader-cache invalidation):**
-  * High-performance D3D12 adapter selection (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`) preferring GPUs with **Mesh Shaders + Shader Model 6.6** (`host.rs`) so dual-GPU laptops and APUs (e.g. Ryzen G Vega + GTX/RTX) never accidentally pick the iGPU, plus a clear startup error if the GPU lacks Mesh Shaders.
-  * `groupshared`-tiled `[numthreads(8, 8, 1)]` indirect-light `ambient::gather` compute shader (`ambient.rs`), dynamic anisotropy cap `VICTORY_MAX_ANISO=4` (`sampler.rs`), inline 5-tap CAS sharpening `VICTORY_SHARPEN=0.55` on the 3D scene plane only (`compose.rs`), and top-right F2 overlay (`host/panel.rs`).
-  * Emergency `critical_commit()` staging throttle (`draw.rs`) to prevent `0x8007000E` (`E_OUTOFMEMORY`) crashes on low-RAM / small-pagefile systems.
+* **GPU performance & visual clarity (v4 — no shader-cache invalidation):**
+  * `groupshared`-tiled `[numthreads(8, 8, 1)]` indirect-light `ambient::gather` compute shader with `rcp`/`rsqrt` and per-list deduplication (`ambient.rs`).
+  * Inline 5-tap Contrast Adaptive Sharpening (`VICTORY_SHARPEN=0.55`, `compose.rs`) on the 3D scene plane only (native 1080p UI/menus stay untouched).
+  * Dynamic anisotropic filtering cap (`VICTORY_MAX_ANISO=4`, `sampler.rs`), dead `CopyForBVHUpdate` skip when `VICTORY_BVH_BUILDER=0` (`pipeline/make.rs`), `VICTORY_CARD_AWAKE=0`, `VICTORY_PORT_CONSTANTS_ORDER_ALONE=0`, and top-right F2 overlay (`host/panel.rs`).
 
 ## Requirements (IMPORTANT)
 
@@ -52,7 +52,7 @@ $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| **Only Lucia's eyes & mouth render** (rest of body/room missing) | Mesh Shaders (`ms_6_6`) are not running — either the GPU lacks Mesh Shaders, Windows picked the integrated GPU, drivers/Windows are outdated, or the cold shader cache is still compiling. | Verify your GPU is **GTX 16xx / RTX / RX 6000+ / Arc**, update GPU drivers & Windows 10 (2004+)/11, rebuild latest `VIctory-LITE` (which now auto-selects the high-performance Mesh-Shader GPU), and wait for/precompile the shader cache. |
+| **Only Lucia's eyes & mouth render** (rest of body/room missing) | Mesh Shaders (`ms_6_6`) are not running — either the GPU lacks Mesh Shaders, Windows picked the integrated GPU, drivers/Windows are outdated, or the cold shader cache is still compiling. | Verify your GPU is **GTX 16xx / RTX / RX 6000+ / Arc**, update GPU drivers & Windows 10 (2004+)/11, on laptops/APUs set `victory.exe` to **High Performance** in Windows Graphics Settings, and wait for/precompile the shader cache. |
 | **Crash at subtitles (`0x8007000E`, `no host list for a state prelude`, `command list did not close`)** | Out of OS committed memory (`RAM + pagefile.sys`), common on 8 GB RAM or small/disabled pagefile. | Set a **32–40 GB manual pagefile on an SSD**, close browser/background apps, and run `.\Play-4GB-VRAM.cmd 8gb` (or `.\Play-4GB-VRAM.cmd` on 16 GB RAM). |
 | **Black screen on first launch while audio plays** | Cold shader cache (`%LOCALAPPDATA%\VIctory\cache-pareto` empty) translating thousands of shaders on CPU. | Wait several minutes for initial compilation to finish, or precompile first with `.\target\release\victory.exe shaders "$env:VICTORY_GAME_DIR"`. |
 

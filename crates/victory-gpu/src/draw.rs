@@ -2706,17 +2706,13 @@ impl State {
         };
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
-        // Under critical OS commit exhaustion, still throttle staging even when
-        // VICTORY_TEXTURE_STAGE_MB is explicitly set so low-RAM PCs do not hit
-        // E_OUTOFMEMORY (0x8007000E) on command list allocation/close.
-        let critical = crate::residency::critical_commit();
-        let bytes_at_most = if required || (asked.is_some() && !critical) {
+        let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {
             crate::residency::prefetch_limit(
                 bytes_at_most,
                 crate::residency::pressured(),
-                critical,
+                crate::residency::critical_commit(),
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
             )
