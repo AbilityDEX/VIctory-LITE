@@ -1,5 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+title VIctory LITE - 4 GB VRAM Launcher
 
 if /i "%~1"=="8gb" (
   echo [VIctory LITE] 8 GB RAM ultra-low memory profile active.
@@ -10,27 +11,78 @@ if /i "%~1"=="8gb" (
   if not defined VICTORY_SEND_SPARE_MB set "VICTORY_SEND_SPARE_MB=16"
 )
 
-if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1"
-if "%VICTORY_GAME_DIR:~-1%"=="\" set "VICTORY_GAME_DIR=%VICTORY_GAME_DIR:~0,-1%"
-if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
-  echo Set VICTORY_GAME_DIR to your own Xbox dump folder containing game_scarlett_master.exe. 1>&2
-  echo Example: 1>&2
-  echo   set "VICTORY_GAME_DIR=D:\Games\MyDump" 1>&2
-  echo   Play-4GB-VRAM.cmd 1>&2
-  echo   For 8 GB RAM PCs with a 32-40 GB SSD pagefile, run: Play-4GB-VRAM.cmd 8gb 1>&2
+set "saved_cfg=%~dp0.victory-game-dir.txt"
+if not defined VICTORY_GAME_DIR if exist "%saved_cfg%" (
+  set /p "VICTORY_GAME_DIR="<"%saved_cfg%"
+)
+
+if defined VICTORY_GAME_DIR call :clean_game_dir
+if not defined VICTORY_GAME_DIR call :autodetect_game_dir
+if defined VICTORY_GAME_DIR if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" call :autodetect_game_dir
+
+:ask_game_dir
+if defined VICTORY_GAME_DIR if exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" goto :have_game_dir
+echo.
+echo [VIctory LITE] Could not find game_scarlett_master.exe automatically.
+echo Drag and drop your Xbox dump folder here - or paste the path - and press Enter:
+echo   Example: D:\Games\MyDump
+echo.
+set "user_dir="
+set /p "user_dir=Game folder path: "
+if not defined user_dir (
+  echo [ERROR] No folder entered. 1>&2
   pause
   exit /b 2
 )
+set "VICTORY_GAME_DIR=%user_dir%"
+call :clean_game_dir
+if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
+  echo.
+  echo [ERROR] game_scarlett_master.exe was not found in:
+  echo   "%VICTORY_GAME_DIR%"
+  echo Please check the folder and try again.
+  set "VICTORY_GAME_DIR="
+  goto :ask_game_dir
+)
+>"%saved_cfg%" echo %VICTORY_GAME_DIR%
+echo [VIctory LITE] Saved game folder path for future launches.
+
+:have_game_dir
+echo [VIctory LITE] Game folder: "%VICTORY_GAME_DIR%"
 
 set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory.exe"
+if not exist "%runner%" goto :missing_runner
+goto :have_runner
+
+:missing_runner
+echo.
+echo [VIctory LITE] Built binary not found at "%~dp0target\release\victory.exe".
+where cargo >nul 2>&1
+if errorlevel 1 (
+  echo [ERROR] Rust cargo was not found in PATH. 1>&2
+  echo Install Rust + MSVC C++ Build Tools, then run: cargo build --release -p victory 1>&2
+  pause
+  exit /b 2
+)
+echo [VIctory LITE] Building victory.exe automatically with: cargo build --release -p victory
+pushd "%~dp0"
+cargo build --release -p victory
+set "build_rc=%errorlevel%"
+popd
+if not "%build_rc%"=="0" (
+  echo [ERROR] Build failed with exit code %build_rc%. 1>&2
+  pause
+  exit /b %build_rc%
+)
+set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" (
-  echo Built binary not found at "%~dp0target\release\victory.exe". 1>&2
-  echo Build it first with: cargo build --release -p victory 1>&2
+  echo [ERROR] Build finished but victory.exe was not found at "%runner%". 1>&2
   pause
   exit /b 2
 )
 
+:have_runner
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not exist "%VICTORY_CACHE_DIR%" (
   echo [VIctory LITE] Notice: shader cache at "%VICTORY_CACHE_DIR%" does not exist yet.
@@ -39,7 +91,7 @@ if not exist "%VICTORY_CACHE_DIR%" (
   echo [VIctory LITE] Tip: precompile first with: "%runner%" shaders "%VICTORY_GAME_DIR%"
 )
 
-rem --- Display & Render Scale (1080p native menus/loading, 960x540 3D scene) ---
+rem --- Display & Render Scale: 1080p native menus/loading, 960x540 3D scene ---
 if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1920x1080"
 if not defined VICTORY_RENDER_SCALE set "VICTORY_RENDER_SCALE=0.5"
 if not defined VICTORY_OWN_UPSCALER set "VICTORY_OWN_UPSCALER=1"
@@ -103,7 +155,7 @@ if not defined VICTORY_PANEL set "VICTORY_PANEL=1"
 if not defined VICTORY_VRAM_STATS set "VICTORY_VRAM_STATS=1"
 if not defined VICTORY_SKIP_PIPELINES set "VICTORY_SKIP_PIPELINES=02384a60fda6f2d0,731a39171b568298"
 
-rem --- Non-RT Lighting / Ambient Fill ---
+rem --- Non-RT Lighting / Ambient Fill & CAS Sharpening ---
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=1.4"
 if not defined VICTORY_AMBIENT_FLOOR set "VICTORY_AMBIENT_FLOOR=1.2"
 if not defined VICTORY_AMBIENT_SHADE set "VICTORY_AMBIENT_SHADE=0.5,0.5"
@@ -115,5 +167,41 @@ if not defined VICTORY_SHARPEN set "VICTORY_SHARPEN=0.55"
 
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 
+echo [VIctory LITE] Launching "%runner%" ...
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
-exit /b %errorlevel%
+set "run_rc=%errorlevel%"
+if not "%run_rc%"=="0" (
+  echo.
+  echo [VIctory LITE] Exited with code %run_rc%.
+  pause
+)
+exit /b %run_rc%
+
+:clean_game_dir
+set "VICTORY_GAME_DIR=%VICTORY_GAME_DIR:"=%"
+:clean_game_dir_loop
+if not defined VICTORY_GAME_DIR goto :eof
+if "%VICTORY_GAME_DIR:~-1%"==" " (
+  set "VICTORY_GAME_DIR=%VICTORY_GAME_DIR:~0,-1%"
+  goto :clean_game_dir_loop
+)
+if "%VICTORY_GAME_DIR:~-1%"=="\" (
+  set "VICTORY_GAME_DIR=%VICTORY_GAME_DIR:~0,-1%"
+  goto :clean_game_dir_loop
+)
+goto :eof
+
+:autodetect_game_dir
+for %%D in ("%~dp0." "%~dp0.." "%~dp0..\GTA6.Xbox.v1.0.2.1" "%~dp0..\GTA6-Game" "%~dp0..\GTA6-Game\GTA6.Xbox.v1.0.2.1") do (
+  if exist "%%~fD\game_scarlett_master.exe" (
+    set "VICTORY_GAME_DIR=%%~fD"
+    goto :eof
+  )
+)
+for /d %%D in ("%~dp0..\GTA6*" "%~dp0..\GTA6-Game\GTA6*") do (
+  if exist "%%~fD\game_scarlett_master.exe" (
+    set "VICTORY_GAME_DIR=%%~fD"
+    goto :eof
+  )
+)
+goto :eof
