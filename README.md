@@ -73,6 +73,7 @@ $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
 Huge thanks to everyone who tested, reported logs, and shared optimizations that made **VIctory LITE v5** possible:
 
 * **[@Dathinel](https://github.com/Dathinel)** ([`Dathinel/victory-4gb`](https://github.com/Dathinel/victory-4gb)) — for measuring and sharing the 41 `bvh_skinning` + 4 RT light-probe skip hashes (`rt_work_off_hashes.txt`) that cut ~40 ms/frame of GPU busy time on 4 GB VRAM cards.
+* **[@purab69](https://github.com/purab69)** — for nighttime lighting & smartphone screen exposure feedback, testing, and launcher tuning contributions.
 * **[@dmmchh](https://github.com/dmmchh)** ([#4](https://github.com/vix0e0e/VIctory-LITE/issues/4)) — for detailed 16 GB RAM multi-run logs and OOM diagnostics.
 * **[@BattleBruh098](https://github.com/BattleBruh098)** ([#5](https://github.com/vix0e0e/VIctory-LITE/issues/5)) — for testing and feedback on RTX 3050 4 GB VRAM.
 * **[@vinicius0309](https://github.com/vinicius0309)** ([#2](https://github.com/vix0e0e/VIctory-LITE/issues/2)) — for the Windows 10 22H2 / RX 6600 report that led to the D3D12 Agility SDK delay-load fix.
