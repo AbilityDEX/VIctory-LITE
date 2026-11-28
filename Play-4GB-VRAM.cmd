@@ -16,14 +16,15 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo Example: 1>&2
   echo   set "VICTORY_GAME_DIR=D:\Games\MyDump" 1>&2
   echo   Play-4GB-VRAM.cmd 1>&2
-  echo   (For 8 GB RAM PCs with a 32-40 GB SSD pagefile, run: Play-4GB-VRAM.cmd 8gb) 1>&2
+  echo   For 8 GB RAM PCs with a 32-40 GB SSD pagefile, run: Play-4GB-VRAM.cmd 8gb 1>&2
   pause
   exit /b 2
 )
 
 set "runner=%~dp0target\release\victory.exe"
+if not exist "%runner%" set "runner=%~dp0victory.exe"
 if not exist "%runner%" (
-  echo Built binary not found at "%runner%". 1>&2
+  echo Built binary not found at "%~dp0target\release\victory.exe". 1>&2
   echo Build it first with: cargo build --release -p victory 1>&2
   pause
   exit /b 2
@@ -32,8 +33,8 @@ if not exist "%runner%" (
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not exist "%VICTORY_CACHE_DIR%" (
   echo [VIctory LITE] Notice: shader cache at "%VICTORY_CACHE_DIR%" does not exist yet.
-  echo [VIctory LITE] The first launch translates shaders on demand ^(expect a black screen
-  echo [VIctory LITE] for several minutes while audio plays until Mesh Shaders compile^).
+  echo [VIctory LITE] The first launch translates shaders on demand - expect a black screen
+  echo [VIctory LITE] for several minutes while audio plays until Mesh Shaders compile.
   echo [VIctory LITE] Tip: precompile first with: "%runner%" shaders "%VICTORY_GAME_DIR%"
 )
 
