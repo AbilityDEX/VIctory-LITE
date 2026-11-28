@@ -19,7 +19,7 @@ A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (
 
 * **GPU performance & visual clarity (no shader-cache invalidation):**
   * High-performance D3D12 adapter selection (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`) preferring GPUs with **Mesh Shaders + Shader Model 6.6** (`host.rs`) so dual-GPU laptops and APUs (e.g. Ryzen G Vega + GTX/RTX) never accidentally pick the iGPU, plus a clear startup error if the GPU lacks Mesh Shaders.
-  * `groupshared`-tiled `[numthreads(8, 8, 1)]` indirect-light `ambient::gather` compute shader (`ambient.rs`), dynamic anisotropy cap `VICTORY_MAX_ANISO=4` (`sampler.rs`), inline 5-tap CAS sharpening `VICTORY_SHARPEN=0.55` on the 3D scene plane only (`compose.rs`), `CopyForBVHUpdate` skip when `VICTORY_BVH_BUILDER=0` (`pipeline/make.rs`), `VICTORY_CARD_AWAKE=0`, `VICTORY_PORT_CONSTANTS_ORDER_ALONE=0`, and top-right F2 overlay (`host/panel.rs`).
+  * `groupshared`-tiled `[numthreads(8, 8, 1)]` indirect-light `ambient::gather` compute shader (`ambient.rs`), dynamic anisotropy cap `VICTORY_MAX_ANISO=4` (`sampler.rs`), inline 5-tap CAS sharpening `VICTORY_SHARPEN=0.55` on the 3D scene plane only (`compose.rs`), and top-right F2 overlay (`host/panel.rs`).
   * Emergency `critical_commit()` staging throttle (`draw.rs`) to prevent `0x8007000E` (`E_OUTOFMEMORY`) crashes on low-RAM / small-pagefile systems.
 
 ## Requirements (IMPORTANT)
