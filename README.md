@@ -1,6 +1,6 @@
 # VIctory LITE
 
-A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (built on top of `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `fxceless/victory-fork`, `Belobug/VIctory-Belobug-AMD`, and `crossducking/RAZDA4A-XEN`) specifically tuned to run on **4 GB VRAM GPUs and 16 GB RAM** (tested on **NVIDIA GTX 1650 4 GB + Ryzen 5 5500 + 16 GB DDR4** with Windows 10 and an SSD pagefile).
+A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (built on top of `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `fxceless/victory-fork`, `Belobug/VIctory-Belobug-AMD`, and `crossducking/RAZDA4A-XEN`) specifically tuned to run on **4 GB VRAM GPUs and 16 GB RAM** (tested on **NVIDIA GTX 1650 4 GB + Ryzen 5 5500 + 16 GB DDR4** with Windows 11 and an SSD pagefile).
 
 **This repository contains no game files, code, or assets.** You need your own legally obtained copy/dump of the title. It is not affiliated with or endorsed by the game's developer or publisher.
 
@@ -55,6 +55,7 @@ $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
 | **Only Lucia's eyes & mouth render** (rest of body/room missing) | Mesh Shaders (`ms_6_6`) are not running — either the GPU lacks Mesh Shaders, Windows picked the integrated GPU, drivers/Windows are outdated, or the cold shader cache is still compiling. | Verify your GPU is **GTX 16xx / RTX / RX 6000+ / Arc**, update GPU drivers & Windows 10 (2004+)/11, on laptops/APUs set `victory.exe` to **High Performance** in Windows Graphics Settings, and wait for/precompile the shader cache. |
 | **Crash at subtitles (`0x8007000E`, `no host list for a state prelude`, `command list did not close`)** | Out of OS committed memory (`RAM + pagefile.sys`), common on 8 GB RAM or small/disabled pagefile. | Set a **32–40 GB manual pagefile on an SSD**, close browser/background apps, and run `.\Play-4GB-VRAM.cmd 8gb` (or `.\Play-4GB-VRAM.cmd` on 16 GB RAM). |
 | **Black screen on first launch while audio plays** | Cold shader cache (`%LOCALAPPDATA%\VIctory\cache-pareto` empty) translating thousands of shaders on CPU. | Wait several minutes for initial compilation to finish, or precompile first with `.\target\release\victory.exe shaders "$env:VICTORY_GAME_DIR"`. |
+| **Crash at startup on Windows 10 22H2 (`0x80070057`, `Unsupported bit-flag set (root signature flags c00)`)** | Windows 10's built-in `System32\D3D12Core.dll` is too old for SM 6.6 directly-indexed heaps. | Download x64 `D3D12Core.dll` from Microsoft's official NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) and place it at `target\release\D3D12\D3D12Core.dll` beside `victory.exe` (`victory.exe` already exports `D3D12SDKVersion=620` and `D3D12SDKPath=.\D3D12\`). |
 
 ---
 
