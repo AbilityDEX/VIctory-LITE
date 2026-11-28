@@ -1,12 +1,23 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 
+if /i "%~1"=="8gb" (
+  echo [VIctory LITE] 8 GB RAM ultra-low memory profile active.
+  if not defined VICTORY_DYNAMIC_SLOTS set "VICTORY_DYNAMIC_SLOTS=262144"
+  if not defined VICTORY_TEXTURE_STAGE_MB set "VICTORY_TEXTURE_STAGE_MB=64"
+  if not defined VICTORY_CARD_BUFFERS_MB set "VICTORY_CARD_BUFFERS_MB=128"
+  if not defined VICTORY_WINDOW_IDLE_MS set "VICTORY_WINDOW_IDLE_MS=1500"
+  if not defined VICTORY_SEND_SPARE_MB set "VICTORY_SEND_SPARE_MB=16"
+)
+
 if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1"
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo Set VICTORY_GAME_DIR to your own Xbox dump folder containing game_scarlett_master.exe. 1>&2
   echo Example: 1>&2
   echo   set "VICTORY_GAME_DIR=D:\Games\MyDump" 1>&2
   echo   Play-4GB-VRAM.cmd 1>&2
+  echo   (For 8 GB RAM PCs with a 32-40 GB SSD pagefile, run: Play-4GB-VRAM.cmd 8gb) 1>&2
+  pause
   exit /b 2
 )
 
@@ -14,10 +25,17 @@ set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" (
   echo Built binary not found at "%runner%". 1>&2
   echo Build it first with: cargo build --release -p victory 1>&2
+  pause
   exit /b 2
 )
 
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
+if not exist "%VICTORY_CACHE_DIR%" (
+  echo [VIctory LITE] Notice: shader cache at "%VICTORY_CACHE_DIR%" does not exist yet.
+  echo [VIctory LITE] The first launch translates shaders on demand ^(expect a black screen
+  echo [VIctory LITE] for several minutes while audio plays until Mesh Shaders compile^).
+  echo [VIctory LITE] Tip: precompile first with: "%runner%" shaders "%VICTORY_GAME_DIR%"
+)
 
 rem --- Display & Render Scale (1080p native menus/loading, 960x540 3D scene) ---
 if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1920x1080"
@@ -68,7 +86,9 @@ if not defined VICTORY_JOIN_COPIES set "VICTORY_JOIN_COPIES=1"
 if not defined VICTORY_INDIRECT_WINDOW set "VICTORY_INDIRECT_WINDOW=1"
 if not defined VICTORY_RELAY_COPY set "VICTORY_RELAY_COPY=1"
 if not defined VICTORY_INDIRECT_BATCH set "VICTORY_INDIRECT_BATCH=2"
-if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
+if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=0"
+if not defined VICTORY_MAX_ANISO set "VICTORY_MAX_ANISO=4"
+if not defined VICTORY_PORT_CONSTANTS_ORDER_ALONE set "VICTORY_PORT_CONSTANTS_ORDER_ALONE=0"
 if not defined VICTORY_WC_NO_BACK set "VICTORY_WC_NO_BACK=1"
 if not defined VICTORY_WC_NO_BACK_MIN_KB set "VICTORY_WC_NO_BACK_MIN_KB=1024"
 if not defined VICTORY_THIN set "VICTORY_THIN=1"
@@ -89,6 +109,7 @@ if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=2.0"
 if not defined VICTORY_AMBIENT_MOST set "VICTORY_AMBIENT_MOST=3"
 if not defined VICTORY_AMBIENT_SPECULAR set "VICTORY_AMBIENT_SPECULAR=1.0"
 if not defined VICTORY_SHADOW_LIFT set "VICTORY_SHADOW_LIFT=1.2"
+if not defined VICTORY_SHARPEN set "VICTORY_SHARPEN=0.55"
 
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 
