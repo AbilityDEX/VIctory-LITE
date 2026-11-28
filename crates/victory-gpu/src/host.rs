@@ -492,6 +492,9 @@ fn sweep_now() {
     let pressured = crate::residency::pressured();
     if pressured {
         trim_spare_chunks();
+        if crate::residency::critical_commit() {
+            bury_now(FINISHED.load(Ordering::Acquire));
+        }
     }
     let incremental = sweep_async() && !pressured;
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -564,8 +567,28 @@ fn bury_async() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_ASYNC").is_none_or(|v| v != "0"))
 }
 
+/// Emergency WDDM SHARED / commit reclaim when an allocation or command list
+/// hits `E_OUTOFMEMORY`, throttled so concurrent callers don't spin.
+fn emergency_reclaim() {
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = coarse_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now < last + 250
+        || LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    bury_now(FINISHED.load(Ordering::Acquire));
+    trim_spare_chunks();
+    crate::shadow::trim_snapshot_pool();
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+}
+
 fn bury_now(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+    let lag = if crate::residency::critical_commit() { 0 } else { bury_lag() };
+    let finished = finished.saturating_sub(lag);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
@@ -6836,7 +6859,7 @@ impl HostList {
         };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
-        let recorded = unsafe {
+        let record_prelude = || unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !to_copy.is_empty() {
@@ -6851,6 +6874,15 @@ impl HostList {
                 list.Close()
             })
         };
+        let mut recorded = record_prelude();
+        if let Err(ref e) = recorded
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            crate::residency::allocation_error(e);
+            emergency_reclaim();
+            crate::shadow::let_go_idle();
+            recorded = record_prelude();
+        }
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
@@ -8752,6 +8784,9 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 crate::residency::allocation_error(&e);
+                if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                    emergency_reclaim();
+                }
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }
@@ -9638,6 +9673,10 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
+                if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                    emergency_reclaim();
+                }
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
