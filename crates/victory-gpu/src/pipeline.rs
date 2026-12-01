@@ -631,7 +631,7 @@ fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
 }
 
 #[cfg(windows)]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
+fn skipped_shader_in(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
@@ -644,10 +644,15 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
+    shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+#[cfg(windows)]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    skipped_shader_in(&p.shaders)
 }
 
 #[cfg(windows)]

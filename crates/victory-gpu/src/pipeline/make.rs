@@ -57,6 +57,11 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    if let Some(hash) = super::skipped_shader_in(shaders) {
+        tracing::info!(hash, "pipeline left out by VICTORY_SKIP_PIPELINES");
+        return Some("shader selected by VICTORY_SKIP_PIPELINES");
+    }
+
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
