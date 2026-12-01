@@ -295,7 +295,11 @@ fn cpu_name() -> &'static str {
         {
             let mut raw = [0u8; 48];
             for (i, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
-                let r = std::arch::x86_64::__cpuid(leaf);
+                // SAFETY: CPUID is available on every x86_64 CPU. The block is
+                // kept for toolchains where the intrinsic is still `unsafe`
+                // (E0133 otherwise); newer ones make it safe, hence the allow.
+                #[allow(unused_unsafe)]
+                let r = unsafe { std::arch::x86_64::__cpuid(leaf) };
                 raw[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
                 raw[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
                 raw[i * 16 + 8..i * 16 + 12].copy_from_slice(&r.ecx.to_le_bytes());

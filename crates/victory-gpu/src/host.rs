@@ -4134,7 +4134,13 @@ impl Host {
             let mesh = ok
                 && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
                 && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-            tracing::info!(mesh, "host mesh shader support");
+            tracing::info!(
+                mesh,
+                mesh_tier = options.MeshShaderTier.0,
+                shader_model = model.HighestShaderModel.0,
+                queried = ok,
+                "host mesh shader support"
+            );
             mesh
         })
     }
@@ -4183,25 +4189,42 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
-        // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
-            (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                list.Close()?;
-                Ok((allocator, list))
-            })()
-        };
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        match made {
+        match self.prelude_objects() {
             Ok(prelude) => Some(prelude),
+            // A list of ours is small, but on an 8 GB host the title's
+            // commit can leave no room for it. Give back what is idle and
+            // try once more before the caller has to end the run.
+            Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+                crate::residency::allocation_error(&e);
+                emergency_reclaim();
+                crate::shadow::let_go_idle();
+                match self.prelude_objects() {
+                    Ok(prelude) => Some(prelude),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "no host list for a prelude, after reclaiming");
+                        None
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "no host list for a prelude");
                 None
             }
+        }
+    }
+
+    /// A prelude's allocator and closed list, as the device makes them.
+    fn prelude_objects(&self) -> windows::core::Result<Prelude> {
+        // SAFETY: plain object creation.
+        unsafe {
+            let allocator: ID3D12CommandAllocator =
+                self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                self.device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            list.Close()?;
+            Ok((allocator, list))
         }
     }
 
@@ -6850,11 +6873,19 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
+        // A prelude that could not be made (no room for it on an 8 GB host)
+        // must not be kept: `get_or_init` would keep the failure for the rest
+        // of the run, and every later frame with a transition would end it.
+        let prelude = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
+            .get()
+            .and_then(|held| held.clone())
+            .or_else(|| {
+                let made = host().and_then(|h| h.make_prelude())?;
+                let _ = self.prelude.set(Some(made.clone()));
+                Some(made)
+            });
+        let Some((allocator, list)) = prelude.as_ref() else {
             fail(format_args!("no host list for a state prelude"));
         };
         // SAFETY: the prelude is not executing (every submission is waited
