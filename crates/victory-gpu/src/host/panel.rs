@@ -1,13 +1,13 @@
 //! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
 //! default; F3 shows and hides it while our window has the focus): a sleek
 //! dark HUD in the upper left corner with large coloured FPS, live frame-time
-//! graph, GPU/VRAM/RAM stats and per-core CPU bars, so that a screenshot
-//! carries them. Made again twice a second from the counters of the frame-rate
+//! graph, GPU/VRAM/RAM stats and per-core CPU bars. F4 opens the keyboard-driven
+//! in-game control panel; its current safe controls are the frame graph and HUD. Made again twice a second from the counters of the frame-rate
 //! line, memory and textures; a frame itself only copies the box out of a
 //! buffer in the card's memory onto the swap chain's buffer.
 
 use std::collections::VecDeque;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,163 @@ fn pressed() -> bool {
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
+}
+
+
+/// Edge-triggered keyboard query for the in-game control panel.
+fn key_pressed(vk: i32) -> bool {
+    static DOWN: OnceLock<Mutex<[bool; 256]>> = OnceLock::new();
+    let down = unsafe { GetAsyncKeyState(vk) } < 0;
+    let mut keys = DOWN.get_or_init(|| Mutex::new([false; 256])).lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut keys[(vk as usize).min(255)];
+    let edge = down && !*slot;
+    *slot = down;
+    if !edge {
+        return false;
+    }
+    let mut process = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
+#[derive(Clone)]
+struct MenuState {
+    open: bool,
+    page: usize,
+    selected: usize,
+    show_graph: bool,
+}
+
+impl MenuState {
+    fn load() -> Self {
+        let mut state = Self { open: false, page: 0, selected: 0, show_graph: true };
+        if let Ok(text) = std::fs::read_to_string("victory-menu.ini") {
+            for line in text.lines() {
+                match line.trim() {
+                    "show_graph=false" => state.show_graph = false,
+                    "show_graph=true" => state.show_graph = true,
+                    _ => {}
+                }
+            }
+        }
+        state
+    }
+
+    fn save(&self) {
+        let text = format!("# Victory-Lite in-game panel preferences\nshow_graph={}\n", self.show_graph);
+        let _ = std::fs::write("victory-menu.ini", text);
+    }
+}
+
+fn menu_state() -> &'static Mutex<MenuState> {
+    static STATE: OnceLock<Mutex<MenuState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(MenuState::load()))
+}
+
+/// Polls menu keys on the game window's presenting thread.
+fn menu_input() -> bool {
+    const VK_F4_KEY: i32 = 0x73;
+    const VK_UP_KEY: i32 = 0x26;
+    const VK_DOWN_KEY: i32 = 0x28;
+    const VK_LEFT_KEY: i32 = 0x25;
+    const VK_RIGHT_KEY: i32 = 0x27;
+    const VK_ENTER_KEY: i32 = 0x0D;
+    const VK_ESCAPE_KEY: i32 = 0x1B;
+    const VK_TAB_KEY: i32 = 0x09;
+
+    let mut state = menu_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
+    if key_pressed(VK_F4_KEY) {
+        state.open = !state.open;
+        changed = true;
+    }
+    if !state.open {
+        return changed;
+    }
+    if key_pressed(VK_ESCAPE_KEY) {
+        state.open = false;
+        return true;
+    }
+    if key_pressed(VK_TAB_KEY) {
+        state.page = (state.page + 1) % 5;
+        state.selected = 0;
+        changed = true;
+    }
+    if key_pressed(VK_UP_KEY) {
+        state.selected = state.selected.saturating_sub(1);
+        changed = true;
+    }
+    if key_pressed(VK_DOWN_KEY) {
+        state.selected = (state.selected + 1).min(2);
+        changed = true;
+    }
+    if key_pressed(VK_LEFT_KEY) || key_pressed(VK_RIGHT_KEY) || key_pressed(VK_ENTER_KEY) {
+        match (state.page, state.selected) {
+            (0, 1) => {
+                state.show_graph = !state.show_graph;
+                state.save();
+                changed = true;
+            }
+            (4, 0) => {
+                state.save();
+                changed = true;
+            }
+            (4, 1) => {
+                state.show_graph = true;
+                state.save();
+                changed = true;
+            }
+            (4, 2) => {
+                state.open = false;
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn paint_menu(canvas: &mut Canvas, state: &MenuState) {
+    let x = 14;
+    let y = 16;
+    let w = BASE_W - 28;
+    let h = BASE_H - 32;
+    canvas.rect(x, y, w, h, [20, 23, 30]);
+    canvas.border(x, y, w, h, [90, 103, 126]);
+    canvas.text(x + 14, y + 12, 2, ORANGE, "VICTORY LITE");
+    canvas.text(x + 174, y + 12, 1, MUTED, "MOD MENU  |  F4 CLOSE");
+    let pages = ["PERF", "SHADERS", "GRAPHICS", "WORLD", "TOOLS"];
+    let mut tx = x + 14;
+    for (i, page) in pages.iter().enumerate() {
+        let color = if i == state.page { YELLOW } else { MUTED };
+        tx = canvas.text(tx, y + 38, 1, color, page) + 12;
+    }
+    canvas.rect(x + 12, y + 54, w - 24, 1, BORDER);
+    let rows: [&str; 3] = match state.page {
+        0 => ["FPS OVERLAY  |  F3 TOGGLE", if state.show_graph { "FRAME GRAPH  |  ON" } else { "FRAME GRAPH  |  OFF" }, "FRAME-TIME AND GPU HUD"],
+        1 => ["PIPELINES BEING MADE  |  LOG", "SHADERS TRANSLATED  |  LOG", "CACHE HITS AND MISSES  |  LOG"],
+        2 => ["RENDER SCALE  |  LAUNCH SETTING", "TEXTURE LIMIT  |  LAUNCH SETTING", "SHADOWS AND LIGHTING  |  GAME SETTING"],
+        3 => ["WORLD DETAIL  |  GAME SETTING", "RENDER PASSES  |  NOT YET HOOKED", "OBJECT FILTERS  |  NOT YET HOOKED"],
+        _ => ["SAVE PANEL PREFERENCES", "RESET PANEL PREFERENCES", "CLOSE MENU"],
+    };
+    for (i, row) in rows.iter().enumerate() {
+        let ry = y + 72 + i as u32 * 34;
+        if i == state.selected {
+            canvas.rect(x + 10, ry - 4, w - 20, 27, [48, 54, 68]);
+            canvas.rect(x + 10, ry - 4, 3, 27, ORANGE);
+        }
+        canvas.text(x + 22, ry + 2, 1, if i == state.selected { WHITE } else { MUTED }, row);
+    }
+    let note = match state.page {
+        0 => "ARROWS SELECT  ENTER/LEFT/RIGHT CHANGE  TAB PAGE",
+        1 => "PIPELINE AND SHADER COUNTERS ARE NOT EXPOSED TO THIS PANEL YET",
+        2 => "THESE VALUES ARE CURRENTLY READ FROM LAUNCH ENVIRONMENT SETTINGS",
+        3 => "PASS AND WORLD CONTROLS REQUIRE LIVE RENDERER HOOKS",
+        _ => "PREFERENCES ARE SAVED TO victory-menu.ini IN THE GAME WORKING DIRECTORY",
+    };
+    canvas.rect(x + 10, y + h - 56, w - 20, 34, [31, 36, 47]);
+    canvas.text(x + 18, y + h - 44, 1, MUTED, note);
+    canvas.text(x + 14, y + h - 16, 1, LABEL, "F4 MENU  |  TAB PAGE  |  UP/DOWN SELECT  |  ENTER APPLY  |  ESC CLOSE");
 }
 
 /// Seven rows of five dots, the leftmost the highest bit.
@@ -540,7 +697,7 @@ fn trunc(s: &str, max: usize) -> String {
 }
 
 /// Paints the full colour HUD canvas.
-fn paint_hud(s: &Snapshot) -> Canvas {
+fn paint_hud(s: &Snapshot, show_graph: bool) -> Canvas {
     let mut c = Canvas::new(BASE_W, BASE_H, BG);
     c.border(0, 0, BASE_W, BASE_H, BORDER);
 
@@ -563,6 +720,7 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c.text_sep(14, 68, 2, MUTED, &trunc(&row3, 43));
 
     // 4. Live frame-time sparkline graph.
+    if show_graph {
     let (gx, gy, gw, gh) = (12u32, 90u32, BASE_W - 24, 76u32);
     c.rect(gx, gy, gw, gh, GRAPH_BG);
     c.border(gx, gy, gw, gh, BORDER);
@@ -597,6 +755,8 @@ fn paint_hud(s: &Snapshot) -> Canvas {
             c.rect(bx, by + cap, bar_w - 1, h - cap, GRAPH_FLOOR);
         }
         c.rect(bx, by, bar_w - 1, cap, top_col);
+    }
+
     }
 
     // 5. Hardware & memory rows.
@@ -710,8 +870,12 @@ impl Buffers {
         Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
     }
 
-    fn write(&mut self, snap: &Snapshot) {
-        let picture = paint_hud(snap).pack(self.scale, self.format, self.pitch as usize);
+    fn write(&mut self, snap: &Snapshot, menu: &MenuState) {
+        let mut canvas = paint_hud(snap, menu.show_graph);
+        if menu.open {
+            paint_menu(&mut canvas, menu);
+        }
+        let picture = canvas.pack(self.scale, self.format, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -763,7 +927,12 @@ impl Panel {
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
-        if !shown().load(Ordering::Relaxed) {
+        let menu_changed = menu_input();
+        if menu_changed {
+            self.changed = true;
+        }
+        let menu_open = menu_state().lock().unwrap_or_else(|e| e.into_inner()).open;
+        if !shown().load(Ordering::Relaxed) && !menu_open {
             self.frames = 0;
             return;
         }
@@ -872,7 +1041,8 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
-        if !shown().load(Ordering::Relaxed) || self.failed {
+        let menu = menu_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if (!shown().load(Ordering::Relaxed) && !menu.open) || self.failed {
             return;
         }
         let Some(snap) = self.snap.as_ref() else {
@@ -892,7 +1062,7 @@ impl Panel {
         }
         let Some(buffers) = &mut self.buffers else { return };
         if std::mem::take(&mut self.changed) {
-            buffers.write(snap);
+            buffers.write(snap, &menu);
         }
         let (w, h) = size(scale);
         let list = &list.list;
@@ -1034,7 +1204,7 @@ mod tests {
             sys_commit_gb: 48.0,
             history_ms: vec![28.0, 31.0, 85.0, 32.0],
         };
-        let canvas = paint_hud(&snap);
+        let canvas = paint_hud(&snap, true);
         for scale in [1u32, 2] {
             let (width, height) = size(scale);
             let pitch = (width * 4).next_multiple_of(256) as usize;
