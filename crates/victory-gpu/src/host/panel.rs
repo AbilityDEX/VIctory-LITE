@@ -119,7 +119,7 @@ impl MenuState {
     }
 
     fn save(&self) {
-        let text = format!("# Victory-Lite in-game panel preferences\\nshow_graph={}\\n", self.show_graph);
+        let text = format!("# Victory-Lite in-game panel preferences\nshow_graph={}\n", self.show_graph);
         let _ = std::fs::write("victory-menu.ini", text);
     }
 }
@@ -720,6 +720,7 @@ fn paint_hud(s: &Snapshot, show_graph: bool) -> Canvas {
     c.text_sep(14, 68, 2, MUTED, &trunc(&row3, 43));
 
     // 4. Live frame-time sparkline graph.
+    if show_graph {
     let (gx, gy, gw, gh) = (12u32, 90u32, BASE_W - 24, 76u32);
     c.rect(gx, gy, gw, gh, GRAPH_BG);
     c.border(gx, gy, gw, gh, BORDER);
@@ -754,6 +755,8 @@ fn paint_hud(s: &Snapshot, show_graph: bool) -> Canvas {
             c.rect(bx, by + cap, bar_w - 1, h - cap, GRAPH_FLOOR);
         }
         c.rect(bx, by, bar_w - 1, cap, top_col);
+    }
+
     }
 
     // 5. Hardware & memory rows.
@@ -924,7 +927,12 @@ impl Panel {
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
-        if !shown().load(Ordering::Relaxed) {
+        let menu_changed = menu_input();
+        if menu_changed {
+            self.changed = true;
+        }
+        let menu_open = menu_state().lock().unwrap_or_else(|e| e.into_inner()).open;
+        if !shown().load(Ordering::Relaxed) && !menu_open {
             self.frames = 0;
             return;
         }
@@ -1033,7 +1041,8 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
-        if !shown().load(Ordering::Relaxed) || self.failed {
+        let menu = menu_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if (!shown().load(Ordering::Relaxed) && !menu.open) || self.failed {
             return;
         }
         let Some(snap) = self.snap.as_ref() else {
